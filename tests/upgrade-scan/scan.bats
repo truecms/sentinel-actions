@@ -20,6 +20,7 @@ setup() {
   export SENTINEL_PROJECT_DIR="$PROJECT"
   export SENTINEL_DRUSH="$ROOT/tests/upgrade-scan/stubs/drush"
   unset SENTINEL_CONNECTOR_API_BASE_URL
+  unset SENTINEL_UPGRADE_STATUS_CONSTRAINT
 }
 
 scan() { run bash "$ROOT/upgrade-scan/scan.sh"; }
@@ -142,7 +143,7 @@ scan() { run bash "$ROOT/upgrade-scan/scan.sh"; }
 @test 'Upgrade Status missing: adds it, then restores composer files' {
   STUB_US_MISSING=1 scan
   [ "$status" -eq 0 ]
-  grep -q 'composer require --dev --no-install --no-interaction --no-progress drupal/upgrade_status$' "$STUB_LOG"
+  grep -Fq 'composer require --dev --no-install --no-interaction --no-progress drupal/upgrade_status:^4.3' "$STUB_LOG"
   grep -q '^composer install --no-interaction --no-progress$' "$STUB_LOG"
   grep -q '"original": true' "$PROJECT/composer.json"
   grep -q '"original": true' "$PROJECT/composer.lock"
@@ -152,6 +153,7 @@ scan() { run bash "$ROOT/upgrade-scan/scan.sh"; }
   STUB_US_MISSING=1 STUB_COMPOSER_FAIL_FIRST=1 scan
   [ "$status" -eq 0 ]
   grep -q 'drupal/core-dev:11.2.5' "$STUB_LOG"
+  grep -Fq 'drupal/upgrade_status:^4.3 drupal/core-dev:11.2.5' "$STUB_LOG"
   grep -q '"original": true' "$PROJECT/composer.json"
 }
 
@@ -307,10 +309,57 @@ scan() { run bash "$ROOT/upgrade-scan/scan.sh"; }
 }
 
 @test 'a locked Upgrade Status is installed from the lock file' {
-  STUB_US_MISSING=1 STUB_LOCKED=1 scan
+  echo '{"packages-dev":[{"name":"drupal/upgrade_status","version":"4.3.11"}]}' > "$PROJECT/composer.lock"
+  STUB_US_MISSING=1 scan
   [ "$status" -eq 0 ]
   grep -q '^composer install --no-interaction --no-progress$' "$STUB_LOG"
   ! grep -q '^composer require' "$STUB_LOG"
+}
+
+@test 'chooses Upgrade Status 5 only when the connector knows the requirements result' {
+  STUB_REQUIREMENTS_SUPPORT=yes STUB_US_MISSING=1 STUB_RESOLVED_VERSION=5.0.0 scan
+  [ "$status" -eq 0 ]
+  grep -Fq 'drupal/upgrade_status:^4.3 || ^5.0' "$STUB_LOG"
+  grep -Fq 'version check version=5.0.0 supported=^4.0 || ^5.0' "$STUB_LOG"
+}
+
+@test 'passes a custom Composer constraint as a single package requirement' {
+  SENTINEL_UPGRADE_STATUS_CONSTRAINT='>=4.3.10 <5' STUB_US_MISSING=1 scan
+  [ "$status" -eq 0 ]
+  grep -Fq 'drupal/upgrade_status:>=4.3.10 <5' "$STUB_LOG"
+  grep -Fq 'requested=>=4.3.10 <5' "$STUB_LOG"
+}
+
+@test 'a custom constraint cannot install an incompatible resolved version' {
+  SENTINEL_UPGRADE_STATUS_CONSTRAINT='^5.0' STUB_US_MISSING=1 STUB_RESOLVED_VERSION=5.0.0 scan
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'incompatible with Sentinel Connector'* ]]
+  grep -q '"reason":"install_failed"' "$STUB_LOG"
+  ! grep -q '^composer install' "$STUB_LOG"
+  grep -q '"original": true' "$PROJECT/composer.lock"
+}
+
+@test 'fails early on an incompatible installed Upgrade Status' {
+  STUB_US_VERSION=5.0.0 scan
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'incompatible with Sentinel Connector'* ]]
+  ! grep -q 'pm:enable\|^composer' "$STUB_LOG"
+}
+
+@test 'fails early when the installed version cannot be identified' {
+  STUB_US_VERSION='' scan
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'Could not verify the Upgrade Status version'* ]]
+  ! grep -q 'pm:enable\|^composer' "$STUB_LOG"
+}
+
+@test 'fails without installing when the locked module violates the requested constraint' {
+  echo '{"packages-dev":[{"name":"drupal/upgrade_status","version":"4.3.10"}]}' > "$PROJECT/composer.lock"
+  SENTINEL_UPGRADE_STATUS_CONSTRAINT='4.3.11' STUB_US_MISSING=1 STUB_CONSTRAINT_MISMATCH=1 scan
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'does not match the configured Composer constraint'* ]]
+  ! grep -q '^composer install\|^composer require' "$STUB_LOG"
+  grep -q '4.3.10' "$PROJECT/composer.lock"
 }
 
 @test 'a database that connects but a site that does not start fails' {
@@ -420,11 +469,21 @@ scan() { run bash "$ROOT/upgrade-scan/scan.sh"; }
   ! grep -q 'pm:uninstall.*node' "$STUB_LOG"
 }
 
-@test 'upgrade-scan/gitlab.yml pins the SHA-256 of scan.sh' {
-  if command -v sha256sum > /dev/null; then
-    sum="$(sha256sum "$ROOT/upgrade-scan/scan.sh" | cut -d' ' -f1)"
+@test 'upgrade-scan/gitlab.yml pins the SHA-256 of scan.sh at its selected release' {
+  local template="$ROOT/upgrade-scan/gitlab.yml"
+  local ref script
+  ref="$(awk '/SENTINEL_ACTIONS_REF:/ {print $2}' "$template")"
+  script="$BATS_TEST_TMPDIR/released-scan.sh"
+  # A release commit prepares the pin before its tag exists.
+  if git -C "$ROOT" rev-parse --verify --quiet "refs/tags/$ref" > /dev/null; then
+    git -C "$ROOT" show "refs/tags/$ref:upgrade-scan/scan.sh" > "$script"
   else
-    sum="$(shasum -a 256 "$ROOT/upgrade-scan/scan.sh" | cut -d' ' -f1)"
+    cp "$ROOT/upgrade-scan/scan.sh" "$script"
   fi
-  grep -q "SENTINEL_SCRIPT_SHA256: $sum" "$ROOT/upgrade-scan/gitlab.yml"
+  if command -v sha256sum > /dev/null; then
+    sum="$(sha256sum "$script" | cut -d' ' -f1)"
+  else
+    sum="$(shasum -a 256 "$script" | cut -d' ' -f1)"
+  fi
+  grep -q "SENTINEL_SCRIPT_SHA256: $sum" "$template"
 }

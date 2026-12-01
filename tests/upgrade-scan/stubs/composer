@@ -2,11 +2,14 @@
 echo "composer $*" >> "$STUB_LOG"
 echo "composer no-dev=${COMPOSER_NO_DEV-unset}" >> "$STUB_LOG"
 if [[ "$1" == config ]]; then echo vendor; exit 0; fi
-if [[ "$1" == show ]]; then [[ -n "${STUB_LOCKED:-}" ]]; exit; fi
 # A require changes both files; an install only writes a missing lock file.
 if [[ "$1" == require ]]; then
   echo '{"changed": true}' > composer.json
-  if [[ -n "${STUB_LOCK_AFTER:-}" ]]; then cp "$STUB_LOCK_AFTER" composer.lock; else echo '{"changed": true}' > composer.lock; fi
+  if [[ -n "${STUB_LOCK_AFTER:-}" ]]; then
+    cp "$STUB_LOCK_AFTER" composer.lock
+  else
+    printf '{"packages-dev":[{"name":"drupal/upgrade_status","version":"%s"}]}\n' "${STUB_RESOLVED_VERSION-4.3.11}" > composer.lock
+  fi
 elif [[ "$1" == install && ! -f composer.lock ]]; then
   echo '{"changed": true}' > composer.lock
 fi

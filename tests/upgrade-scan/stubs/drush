@@ -14,7 +14,13 @@ case "$1" in
   php:eval)
     if [[ "$2" == *CONNECTOR_VERSION* ]]; then echo "${STUB_CONNECTOR-1.6.0}";
     elif [[ "$2" == *ApiBaseUrlResolver* ]]; then [[ -n "${STUB_RESOLVE_FAIL:-}" ]] && exit 1; echo "${STUB_CONNECTOR_URL-${SENTINEL_CONNECTOR_API_BASE_URL-}}";
-    elif [[ -n "${STUB_US_MISSING:-}" ]]; then echo no; else echo yes; fi ;;
+    elif [[ "$2" == *NEXT_STEPS* ]]; then echo "${STUB_REQUIREMENTS_SUPPORT-no}";
+    elif [[ "$2" == *SENTINEL_CHECK_VERSION* ]]; then
+      echo "version check version=${SENTINEL_CHECK_VERSION} supported=${SENTINEL_SUPPORTED} requested=${SENTINEL_REQUESTED}" >> "$STUB_LOG"
+      if [[ -z "$SENTINEL_CHECK_VERSION" ]]; then exit 1;
+      elif [[ "$SENTINEL_CHECK_VERSION" == 5.* && "$SENTINEL_SUPPORTED" != *'^5.0'* ]]; then echo unsupported;
+      elif [[ -n "${STUB_CONSTRAINT_MISMATCH:-}" ]]; then echo mismatch; else echo compatible; fi
+    elif [[ -n "${STUB_US_MISSING:-}" ]]; then echo missing; else echo "${STUB_US_VERSION-4.3.11}"; fi ;;
   pm:list)
     [[ -n "${STUB_LIST_FAIL:-}" ]] && exit 1
     if [[ -n "${STUB_LIST_FAIL_AFTER:-}" && -f "$state" ]]; then exit 1; fi
