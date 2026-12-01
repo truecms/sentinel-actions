@@ -16,6 +16,7 @@
 #                           current directory.
 #   SENTINEL_DRUSH          Optional. The Drush command. Default:
 #                           vendor/bin/drush, else drush on the PATH.
+#   SENTINEL_UPGRADE_STATUS_CONSTRAINT  Optional Composer constraint.
 #
 # Exit codes: 0 done, or skipped on purpose (switch off, no database, scan
 # route closed). 1 a real fault, already reported to Sentinel where possible.
@@ -230,6 +231,60 @@ if [[ -z "$connector" ]] || ! php -r 'exit(version_compare($argv[1], $argv[2], "
   exit 1
 fi
 
+# Upgrade Status 5 introduced the "requirements" result category.
+supported='^4.0'
+default_constraint='^4.3'
+# shellcheck disable=SC2016 # PHP code, expanded by PHP.
+requirements_support="$("${drush[@]}" php:eval '
+  $categoryList = "Drupal\\sentinel_connector\\UpgradeStatusCollector::NEXT_STEPS";
+  echo defined($categoryList) && in_array("requirements", constant($categoryList), TRUE) ? "yes" : "no";
+' 2> /dev/null | trim)" || requirements_support='no'
+if [[ "$requirements_support" == yes ]]; then
+  supported='^4.0 || ^5.0'
+  default_constraint='^4.3 || ^5.0'
+fi
+requested="${SENTINEL_UPGRADE_STATUS_CONSTRAINT:-}"
+requirement="drupal/upgrade_status:${requested:-$default_constraint}"
+
+check_upgrade_status_version() {
+  local version="$1" result
+  # shellcheck disable=SC2016 # PHP code, expanded by PHP.
+  result="$(SENTINEL_CHECK_VERSION="$version" SENTINEL_SUPPORTED="$supported" SENTINEL_REQUESTED="$requested" \
+    "${drush[@]}" php:eval '
+      $version = getenv("SENTINEL_CHECK_VERSION");
+      $requested = getenv("SENTINEL_REQUESTED");
+      if (!\Composer\Semver\Semver::satisfies($version, getenv("SENTINEL_SUPPORTED"))) {
+        echo "unsupported";
+      }
+      elseif ($requested !== "" && !\Composer\Semver\Semver::satisfies($version, $requested)) {
+        echo "mismatch";
+      }
+      else {
+        echo "compatible";
+      }
+    ' 2> /dev/null | trim)" || result=''
+  case "$result" in
+    compatible) return 0 ;;
+    unsupported) log "Upgrade Status $version is incompatible with Sentinel Connector $connector (supported: $supported)." ;;
+    mismatch) log "Upgrade Status $version does not match the configured Composer constraint." ;;
+    *) log 'Could not verify the Upgrade Status version and Composer constraint.' ;;
+  esac
+  return 1
+}
+
+locked_upgrade_status_version() {
+  [[ -f composer.lock ]] || return 0
+  # shellcheck disable=SC2016 # PHP code, expanded by PHP.
+  php -r '
+    $lock = json_decode(file_get_contents("composer.lock"), TRUE, 512, JSON_THROW_ON_ERROR);
+    foreach (array_merge($lock["packages"] ?? [], $lock["packages-dev"] ?? []) as $package) {
+      if ($package["name"] === "drupal/upgrade_status") {
+        echo $package["version"];
+        break;
+      }
+    }'
+}
+
 # Every package the site's lock file held is still at the same version.
 locked_versions_kept() {
   [[ -f "$work/composer.lock" ]] || return 0
@@ -254,8 +309,20 @@ locked_versions_kept() {
 }
 
 # 3. Upgrade Status, added for this run only, never changing locked versions.
-present="$("${drush[@]}" php:eval 'echo \Drupal::service("extension.list.module")->exists("upgrade_status") ? "yes" : "no";' 2> /dev/null | trim)" || present=''
-if [[ "$present" != 'yes' ]]; then
+# shellcheck disable=SC2016 # PHP code, expanded by PHP.
+installed="$("${drush[@]}" php:eval '
+  $list = \Drupal::service("extension.list.module");
+  if (!$list->exists("upgrade_status")) {
+    echo "missing";
+  }
+  elseif (\Composer\InstalledVersions::isInstalled("drupal/upgrade_status")) {
+    echo \Composer\InstalledVersions::getPrettyVersion("drupal/upgrade_status");
+  }
+  else {
+    echo $list->getExtensionInfo("upgrade_status")["version"] ?? "";
+  }
+' 2> /dev/null | trim)" || installed=''
+if [[ "$installed" == missing ]]; then
   log 'Adding Upgrade Status for this run.'
   cp composer.json "$work/composer.json" || fail 'There is no composer.json here. Set SENTINEL_PROJECT_DIR.'
   if [[ -f composer.lock ]]; then
@@ -272,26 +339,34 @@ if [[ "$present" != 'yes' ]]; then
     # shellcheck disable=SC2016 # PHP code, expanded by PHP.
     php -r '$d = json_decode(file_get_contents($argv[1]), TRUE); if (is_array($d) && isset($d["dev"])) { echo $d["dev"] ? "0" : "1"; }' "$vendor/composer/installed.json" > "$work/no_dev" 2> /dev/null || : > "$work/no_dev"
   fi
-  if composer show --locked drupal/upgrade_status > /dev/null 2>&1; then
+  if ! locked="$(locked_upgrade_status_version)"; then
+    log 'Could not read composer.lock while checking Upgrade Status.'
+    report_problem install_failed || true
+    exit 1
+  elif [[ -n "$locked" ]]; then
     # Already in the lock file, as a dev package left out of the image:
     # install exactly what the lock file holds.
-    touch "$work/installed"
-    COMPOSER_NO_DEV=0 composer install --no-interaction --no-progress > "$work/composer.log" 2>&1
+    check_upgrade_status_version "$locked" && touch "$work/installed" && \
+      COMPOSER_NO_DEV=0 composer install --no-interaction --no-progress > "$work/composer.log" 2>&1
   else
     # Change the lock file only, check it, and only then install from it, so
     # a refused change never touches the installed packages.
-    COMPOSER_NO_DEV=0 composer require --dev --no-install --no-interaction --no-progress drupal/upgrade_status > "$work/composer.log" 2>&1 || {
+    COMPOSER_NO_DEV=0 composer require --dev --no-install --no-interaction --no-progress "$requirement" > "$work/composer.log" 2>&1 || {
       core="$("${drush[@]}" status --field=drupal-version 2> /dev/null | trim)"
-      [[ -n "$core" ]] && COMPOSER_NO_DEV=0 composer require --dev --no-install --no-interaction --no-progress drupal/upgrade_status "drupal/core-dev:$core" > "$work/composer.log" 2>&1
-    } && locked_versions_kept && touch "$work/installed" && COMPOSER_NO_DEV=0 composer install --no-interaction --no-progress >> "$work/composer.log" 2>&1
+      [[ -n "$core" ]] && COMPOSER_NO_DEV=0 composer require --dev --no-install --no-interaction --no-progress "$requirement" "drupal/core-dev:$core" > "$work/composer.log" 2>&1
+    } && locked_versions_kept && locked="$(locked_upgrade_status_version)" && check_upgrade_status_version "$locked" && \
+      touch "$work/installed" && COMPOSER_NO_DEV=0 composer install --no-interaction --no-progress >> "$work/composer.log" 2>&1
   fi
   # shellcheck disable=SC2181 # The status of whichever branch ran.
   if [[ $? -ne 0 ]]; then
-    tail -n 20 "$work/composer.log" >&2
+    [[ ! -f "$work/composer.log" ]] || tail -n 20 "$work/composer.log" >&2
     log "Composer could not add Upgrade Status without changing the site's locked versions."
     report_problem install_failed || true
     exit 1
   fi
+elif ! check_upgrade_status_version "$installed"; then
+  report_problem install_failed || true
+  exit 1
 fi
 enabled_modules() {
   "${drush[@]}" pm:list --type=module --status=enabled --field=name 2> /dev/null | tr -d ' ' | sort

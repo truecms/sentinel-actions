@@ -32,6 +32,10 @@ inputs:
     description: The Drush command. Leave empty for vendor/bin/drush.
     required: false
     default: ''
+  upgrade-status-constraint:
+    description: Optional Composer constraint for Upgrade Status. The connector must support the selected version.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -45,4 +49,5 @@ runs:
         SENTINEL_API_URL: ${{ inputs.api-url }}
         SENTINEL_PROJECT_DIR: ${{ inputs.working-directory }}
         SENTINEL_DRUSH: ${{ inputs.drush }}
+        SENTINEL_UPGRADE_STATUS_CONSTRAINT: ${{ inputs.upgrade-status-constraint }}
       run: bash "$GITHUB_ACTION_PATH/scan.sh"

@@ -50,6 +50,7 @@ See [`examples/github-workflow.yml`](examples/github-workflow.yml):
 | `api-url` | no | Sentinel API base URL, `https://` (plain `http://` only for localhost). Empty: the connector's setting, else production. |
 | `working-directory` | no | Where to start. Default: `.` If Drush is not found there, the `drush` on the image's PATH is used, and the Composer root is found from Drupal. |
 | `drush` | no | The Drush command. Default: `vendor/bin/drush`, else `drush`. |
+| `upgrade-status-constraint` | no | Composer constraint for Upgrade Status, such as `^4.3`. The action checks the constraint and connector compatibility before scanning. |
 
 If your image keeps the site somewhere else (for example `/app`), set
 `working-directory: /app`. The checkout step is only needed when your image
@@ -84,6 +85,14 @@ its inputs.
 | `SENTINEL_API_URL` | Optional API base URL, with no path. |
 | `SENTINEL_PROJECT_DIR` | Optional start folder. |
 | `SENTINEL_DRUSH` | Optional Drush command. |
+| `SENTINEL_UPGRADE_STATUS_CONSTRAINT` | Optional Composer constraint for Upgrade Status. Set this directly in GitLab CI or use the GitHub Actions input. |
+
+The action defaults to Upgrade Status 4.3 or later in the 4.x series.
+It allows 5.x when the installed connector recognises the `requirements`
+result category added in Upgrade Status 5. An installed or locked version
+must match the connector's supported versions and any explicit constraint.
+The scan fails before changing the installed packages if the locked version
+is incompatible.
 
 Without `SENTINEL_API_URL`, results and problems go to the API URL the
 connector is set to use. If that setting is not valid, the job fails and sends
